@@ -12,10 +12,11 @@ A Chrome extension that adds smooth crossfade functionality to YouTube Music pla
 
 ## How It Works
 
-When a song transition is detected in your YouTube Music playlist:
-1. The current song's volume gradually fades out
-2. The new song fades in smoothly
-3. Transition happens over your configured duration
+The extension creates Spotify-style crossfade by:
+1. **Monitoring playback**: Continuously tracks the current song's progress
+2. **Early transition**: Triggers the next song when X seconds remain (where X = your crossfade duration)
+3. **Smooth fade**: The next song starts at volume 0 and smoothly fades to full volume over the configured duration
+4. **Seamless overlap**: Creates the perception of overlapping audio even with YouTube Music's single video element
 
 ## Installation
 
@@ -77,25 +78,25 @@ All settings are stored in Chrome's sync storage and persist across devices (if 
 
 ## Technical Details
 
-### Transition Detection
+### Crossfade Triggering
 
-The extension detects song transitions using:
-- `loadstart` event on the video element
-- Source (`src`) attribute changes
-- Current time resets
+The extension triggers crossfade by:
+- Monitoring `timeupdate` events to track playback position
+- When `(duration - currentTime) <= crossfadeDuration`, programmatically clicks the "Next" button
+- Immediately sets next song's volume to 0 and fades to 1.0
 
 ### Volume Fade Animation
 
 - Uses `requestAnimationFrame` for smooth 60fps animation
-- Linear interpolation between start and end volumes
-- Respects pause events during fade
+- Linear interpolation from 0 to 1.0 volume
+- Creates seamless transition perception
 
-### Pause Behavior
+### Edge Case Handling
 
-If you pause during a crossfade:
-- The fade animation stops
-- Volume is restored to the previous song's level
-- Prevents abrupt volume changes
+- **Short songs**: Skips crossfade if song is shorter than 2x crossfade duration
+- **Playlist end**: Detects when next button is unavailable
+- **Manual skip**: Cancels active crossfade and resets state if user manually clicks next/previous
+- **Pause**: Stops fade and restores volume to 1.0 if paused during crossfade
 
 ## Privacy & Permissions
 
@@ -105,9 +106,10 @@ If you pause during a crossfade:
 
 ## Known Limitations
 
-1. **YouTube Music Player Constraints**: The extension works with the video element's volume property, which YouTube Music may override in certain scenarios
-2. **Manual Skips**: Crossfade applies to auto-transitions in playlists; manual next/previous skips may have different behavior
-3. **Offline Content**: Only works for streamed content, not downloaded music
+1. **Single Video Element**: YouTube Music uses one video element, so true overlapping audio isn't possible - the extension creates the perception of overlap by triggering transitions early
+2. **Short Songs**: Songs shorter than 2x the crossfade duration will skip crossfade to avoid premature transitions
+3. **UI Dependencies**: Relies on finding the "Next" button in YouTube Music's UI - may need updates if YouTube Music changes their interface
+4. **Offline Content**: Only works for streamed content with autoplay enabled
 
 ## Future Improvements
 

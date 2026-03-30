@@ -14,6 +14,8 @@ let fadeEndVolume = 1;
 let fadeType = 'in'; // 'in' or 'out'
 let previousVideoSrc = null;
 let animationId = null;
+let crossfadeTriggered = false;
+let lastCheckedTime = 0;
 
 // Initialize extension
 function init() {
@@ -43,114 +45,244 @@ function waitForVideoElement() {
 function setupVideoListeners() {
   if (!video) return;
 
-  // Monitor readyState to detect when next song is loading
-  // ReadyState: 0=HAVE_NOTHING, 1=HAVE_METADATA, 2=HAVE_CURRENT_DATA, 3=HAVE_FUTURE_DATA, 4=HAVE_ENOUGH_DATA
-  video.addEventListener('loadstart', onNextSongLoadingDetected);
+  // Monitor playback time to trigger crossfade before song ends
+  video.addEventListener('timeupdate', onTimeUpdate);
   
-  // Also listen for playing event to catch actual song switch
-  video.addEventListener('playing', onSongActuallyPlaying);
-  
-  // Monitor for src changes (more reliable for YTM)
-  const originalSrcSetter = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src').set;
-  Object.defineProperty(video, 'src', {
-    set(value) {
-      if (previousVideoSrc !== value && previousVideoSrc !== null) {
-        console.log(`[YT Crossfade] Source changed: ${previousVideoSrc?.substring(0, 50)}... → ${value?.substring(0, 50)}...`);
-        // Flag that new song is loading, but don't fade yet
-        onNextSongLoadingDetected();
-      }
-      previousVideoSrc = value;
-      originalSrcSetter.call(video, value);
-    },
-    get() {
-      return originalSrcSetter?.call(video);
-    }
-  });
+  // Monitor for song changes to reset state
+  video.addEventListener('loadstart', onSongChange);
+  video.addEventListener('playing', onSongChange);
 
   // Monitor for play events during fading
   video.addEventListener('play', onPlay);
   video.addEventListener('pause', onPause);
+  
+  // Setup mutation observer to detect manual skip button clicks
+  setupManualSkipDetection();
 }
 
-// Next song detected as loading (but may not be ready yet)
-function onNextSongLoadingDetected() {
-  if (!crossfadeEnabled || isTransitioning) return;
-
-  console.log('[YT Crossfade] Next song loading detected');
+// Monitor playback time to trigger crossfade before song ends
+function onTimeUpdate() {
+  if (!crossfadeEnabled || !video || crossfadeTriggered) return;
   
-  // Don't start fade yet - wait for song to actually start playing
-  // This ensures the next song is buffered and ready
-}
-
-// Called when a song actually starts playing (after being loaded)
-function onSongActuallyPlaying() {
-  if (!crossfadeEnabled) return;
-
-  // Check if current time is near 0 (indicates a new song just started)
-  // Also check that we're not already in a transition
-  const isNewSongStart = video.currentTime < 0.5;
-  const hasBufferedData = video.readyState >= 2; // HAVE_CURRENT_DATA or better
+  const currentTime = video.currentTime;
+  const duration = video.duration;
   
-  if (isNewSongStart && hasBufferedData && !isTransitioning) {
-    isTransitioning = true;
-    console.log(`[YT Crossfade] New song detected - Ready state: ${video.readyState}, CurrentTime: ${video.currentTime.toFixed(2)}s`);
-    console.log('[YT Crossfade] Starting crossfade sequence');
-
-    // Store current volume before fade
-    previousVolume = video.volume || targetVolume;
+  // Skip if duration not available or invalid
+  if (!duration || isNaN(duration) || duration === Infinity) return;
+  
+  // Calculate time remaining
+  const timeRemaining = duration - currentTime;
+  
+  // Check if song is too short for crossfade
+  if (duration < crossfadduration * 2) {
+    // Song too short, skip crossfade
+    return;
+  }
+  
+  // Trigger crossfade when time remaining equals crossfade duration (with small buffer)
+  if (timeRemaining <= crossfadduration + 0.1 && timeRemaining > 0) {
+    // Prevent multiple triggers
+    if (currentTime - lastCheckedTime < 0.5) return;
+    lastCheckedTime = currentTime;
     
-    // Start fade out immediately
-    startFadeOut();
-
-    // After fade out completes, start fade in
-    const fadeOutDuration = crossfadduration * 1000;
-    setTimeout(() => {
-      if (isFading && fadeType === 'out') {
-        startFadeIn();
-      }
-    }, fadeOutDuration);
+    console.log(`[YT Crossfade] Crossfade trigger point reached - Time remaining: ${timeRemaining.toFixed(2)}s`);
+    triggerCrossfade();
   }
 }
 
-// Start volume fade out
-function startFadeOut() {
-  if (isFading && fadeType === 'out') return; // Already fading out
-
-  if (animationId) cancelAnimationFrame(animationId);
-
-  isFading = true;
-  fadeType = 'out';
-  currentFadeStartTime = performance.now();
-  fadeStartVolume = video.volume || previousVolume;
-  fadeEndVolume = 0;
-
-  console.log(`[YT Crossfade] Fading out from ${fadeStartVolume.toFixed(2)} to 0 over ${crossfadduration}s`);
-  
-  // Safety: if next song hasn't loaded after fade duration + 2 seconds, restore volume
-  const safetyTimeout = setTimeout(() => {
-    if (video.currentTime < 0.5) {
-      console.log('[YT Crossfade] Safety timeout: next song not loaded, restoring volume');
-      video.volume = previousVolume;
-      isFading = false;
-      isTransitioning = false;
+// Reset state when new song starts
+function onSongChange() {
+  // Reset crossfade trigger flag for next song
+  if (video && video.currentTime < 0.5) {
+    // If we're transitioning (we triggered the next song), start the crossfade
+    if (isTransitioning && !isFading) {
+      console.log('[YT Crossfade] New song started after trigger - beginning crossfade');
+      startCrossfade();
     }
-  }, (crossfadduration + 2) * 1000);
-
-  performFade();
+    // If we were in the middle of a crossfade and song changed
+    // (due to manual skip), clean up state
+    else if (isFading && !isTransitioning) {
+      console.log('[YT Crossfade] Manual skip detected during crossfade - resetting state');
+      if (animationId) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+      }
+      isFading = false;
+      video.volume = 1.0;
+      crossfadeTriggered = false;
+      lastCheckedTime = 0;
+    }
+    // Normal new song (not triggered by us)
+    else if (!isTransitioning && !isFading) {
+      crossfadeTriggered = false;
+      lastCheckedTime = 0;
+      console.log('[YT Crossfade] New song detected - Ready for next crossfade');
+    }
+  }
 }
 
-// Start volume fade in
-function startFadeIn() {
-  if (isFading && fadeType === 'in') return; // Already fading in
+// Setup detection for manual skip button clicks
+function setupManualSkipDetection() {
+  // Add click listeners to next/previous buttons
+  const addClickListeners = () => {
+    const nextButton = findNextButton();
+    const prevButton = findPreviousButton();
+    
+    if (nextButton && !nextButton.hasAttribute('data-crossfade-listener')) {
+      nextButton.setAttribute('data-crossfade-listener', 'true');
+      nextButton.addEventListener('click', handleManualSkip);
+    }
+    
+    if (prevButton && !prevButton.hasAttribute('data-crossfade-listener')) {
+      prevButton.setAttribute('data-crossfade-listener', 'true');
+      prevButton.addEventListener('click', handleManualSkip);
+    }
+  };
+  
+  // Initial setup
+  addClickListeners();
+  
+  // Re-check periodically in case buttons are recreated
+  setInterval(addClickListeners, 2000);
+}
 
-  if (animationId) cancelAnimationFrame(animationId);
+// Find the previous button in YouTube Music UI
+function findPreviousButton() {
+  const selectors = [
+    'ytmusic-player-bar .previous-button',
+    '[aria-label="Previous"]',
+    '.previous-button',
+    'button[title="Previous"]',
+    '#left-controls .previous-button'
+  ];
+  
+  for (const selector of selectors) {
+    const button = document.querySelector(selector);
+    if (button && !button.disabled) {
+      return button;
+    }
+  }
+  
+  const buttons = document.querySelectorAll('button');
+  for (const button of buttons) {
+    const ariaLabel = button.getAttribute('aria-label');
+    const title = button.getAttribute('title');
+    if ((ariaLabel && ariaLabel.toLowerCase().includes('previous')) ||
+        (title && title.toLowerCase().includes('previous'))) {
+      if (!button.disabled) {
+        return button;
+      }
+    }
+  }
+  
+  return null;
+}
 
+// Handle manual skip button clicks
+function handleManualSkip(event) {
+  // Only handle if we're currently in a crossfade
+  if (!isTransitioning && !isFading) return;
+  
+  console.log('[YT Crossfade] Manual skip detected during crossfade - cancelling fade');
+  
+  // Cancel any ongoing animation
+  if (animationId) {
+    cancelAnimationFrame(animationId);
+    animationId = null;
+  }
+  
+  // Reset state
+  isFading = false;
+  isTransitioning = false;
+  crossfadeTriggered = false;
+  video.volume = 1.0;
+}
+
+// Trigger crossfade by clicking next button
+function triggerCrossfade() {
+  if (crossfadeTriggered || isTransitioning) return;
+  
+  console.log('[YT Crossfade] Triggering early song transition for crossfade');
+  crossfadeTriggered = true;
+  isTransitioning = true;
+  
+  // Store current volume
+  previousVolume = video.volume;
+  
+  // Try to find and click the next button
+  const nextButton = findNextButton();
+  if (nextButton) {
+    console.log('[YT Crossfade] Clicking next button programmatically');
+    nextButton.click();
+    
+    // Don't start crossfade here - wait for onSongChange to detect new song
+    // and then start the crossfade. This ensures the new song has loaded.
+    
+    // Safety timeout: if new song doesn't start within 3 seconds, reset state
+    setTimeout(() => {
+      if (isTransitioning && !isFading) {
+        console.warn('[YT Crossfade] Timeout: Next song did not start, resetting state');
+        isTransitioning = false;
+        crossfadeTriggered = false;
+      }
+    }, 3000);
+  } else {
+    console.warn('[YT Crossfade] Next button not found - crossfade cancelled');
+    crossfadeTriggered = false;
+    isTransitioning = false;
+  }
+}
+
+// Find the next button in YouTube Music UI
+function findNextButton() {
+  // Try multiple selectors
+  const selectors = [
+    'ytmusic-player-bar .next-button',
+    '[aria-label="Next"]',
+    '.next-button',
+    'button[title="Next"]',
+    '#right-controls .next-button'
+  ];
+  
+  for (const selector of selectors) {
+    const button = document.querySelector(selector);
+    if (button && !button.disabled) {
+      return button;
+    }
+  }
+  
+  // Fallback: try finding by class patterns
+  const buttons = document.querySelectorAll('button');
+  for (const button of buttons) {
+    const ariaLabel = button.getAttribute('aria-label');
+    const title = button.getAttribute('title');
+    if ((ariaLabel && ariaLabel.toLowerCase().includes('next')) ||
+        (title && title.toLowerCase().includes('next'))) {
+      if (!button.disabled) {
+        return button;
+      }
+    }
+  }
+  
+  return null;
+}
+
+// Start crossfade (called after triggering next song)
+function startCrossfade() {
+  if (isFading) return;
+  
+  console.log('[YT Crossfade] Starting crossfade - Setting volume to 0 and fading to 1.0');
+  
+  // Immediately set volume to 0 for next song
+  video.volume = 0;
+  
+  // Start fade in animation
   isFading = true;
   fadeType = 'in';
   currentFadeStartTime = performance.now();
   fadeStartVolume = 0;
-  fadeEndVolume = targetVolume;
-
+  fadeEndVolume = 1.0;
+  
   console.log(`[YT Crossfade] Fading in from 0 to ${fadeEndVolume.toFixed(2)} over ${crossfadduration}s`);
   performFade();
 }
@@ -171,7 +303,7 @@ function performFade() {
     if (Math.floor(elapsed * 20) % 10 === 0) {
       const logProgress = (progress * 100).toFixed(1);
       const logVolume = video.volume.toFixed(2);
-      console.log(`[YT Crossfade] ${fadeType.toUpperCase()} - Progress: ${logProgress}% | Volume: ${logVolume} | CurrentTime: ${video.currentTime.toFixed(1)}s`);
+      console.log(`[YT Crossfade] CROSSFADE - Progress: ${logProgress}% | Volume: ${logVolume} | CurrentTime: ${video.currentTime.toFixed(1)}s`);
     }
 
     // Continue fading or finish
@@ -181,21 +313,15 @@ function performFade() {
       // Fade complete
       video.volume = fadeEndVolume;
       isFading = false;
-
-      if (fadeType === 'out') {
-        console.log(`[YT Crossfade] Fade out complete - Volume set to 0`);
-      } else {
-        console.log(`[YT Crossfade] Fade in complete - Volume set to ${fadeEndVolume.toFixed(2)}`);
-        isTransitioning = false;
-      }
+      isTransitioning = false;
+      console.log(`[YT Crossfade] Crossfade complete - Volume set to ${fadeEndVolume.toFixed(2)}`);
     }
   });
 }
 
 // Handle play event
 function onPlay() {
-  // onSongActuallyPlaying handles the transition detection
-  // This just ensures we don't have stuck fades on resume
+  // Resume fade if we were fading when paused
   if (isFading) {
     console.log('[YT Crossfade] Resume during fade - continuing fade');
   }
@@ -203,12 +329,20 @@ function onPlay() {
 
 // Handle pause event - stop fade and restore volume if paused during transition
 function onPause() {
-  if (isFading && fadeType === 'out') {
-    // If paused during fade out, restore to previous volume
-    video.volume = previousVolume;
+  if (isFading) {
+    // Cancel animation
+    if (animationId) {
+      cancelAnimationFrame(animationId);
+      animationId = null;
+    }
+    
+    // Restore volume to 1.0 to avoid stuck low volume
+    video.volume = 1.0;
     isFading = false;
     isTransitioning = false;
-    console.log('[YT Crossfade] Paused during fade - restored volume');
+    crossfadeTriggered = false;
+    
+    console.log('[YT Crossfade] Paused during crossfade - restored volume and reset state');
   }
 }
 
